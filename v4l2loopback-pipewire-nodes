@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# v4l2loopback-pipewire-nodes
+#
+# Makes v4l2loopback cameras, such as the OBS Virtual Camera, visible to apps
+# that list cameras through PipeWire (the new Discord client, for example).
+#
+# OBS loads v4l2loopback with exclusive_caps=1, so the device only reports
+# itself as a camera while OBS is feeding it. WirePlumber probes each video
+# device once, when it appears. If that happens before OBS starts feeding the
+# device, WirePlumber records it as output-only and never creates a camera node.
+#
+# This script creates the missing camera node. It runs as a systemd user
+# service, needs no root, and leaves every system file alone.
+#
+# Usage: v4l2loopback-pipewire-nodes install | uninstall | status | sync | watch
+
+set -euo pipefail
+
+readonly program_name="v4l2loopback-pipewire-nodes"
+readonly unit_name="$program_name.service"
+readonly managed_property="v4l2loopback-pipewire-nodes.managed"
+readonly sysfs_video_dir="${V4L2LOOPBACK_SYSFS_DIR:-/sys/devices/virtual/video4linux}"
+readonly install_subpath=".local/bin/$program_name"
+readonly installed_script="$HOME/$install_subpath"
+readonly unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit_name"
+readonly probe_wait_attempts=10
+readonly probe_wait_interval=0.5
+readonly required_commands=(pw-cli pw-dump jq udevadm systemctl)
+
+log() { printf '%s\n' "$*"; }
+
+die() {
+    printf '%s: %s\n' "$program_name" "$*" >&2
+    exit 1
+}
+
+require_commands() {
+    local command missing=()
+    for command in "${required_commands[@]}"; do
+        command -v "$command" >/dev/null || missing+=("$command")
+    done
+    if (( ${#missing[@]} > 0 )); then
+        die "missing required commands: ${missing[*]} (on Arch and CachyOS: sudo pacman -S --needed pipewire jq)"
+    fi
+}
+
+refuse_root() {
+    if (( EUID == 0 )); then
+        die "run this as your normal user, not with sudo. It manages a user service."
+    fi
+}
+
+# Checked once per pass, so a failed or garbled dump stops the run instead of
+# looking like "PipeWire has no nodes" and producing duplicates.
+read_pipewire_objects() {
+    local objects
+    objects=$(pw-dump) || die "cannot talk to PipeWire. Is it running?"
+    jq -e 'type == "array"' <<<"$objects" >/dev/null 2>&1 \
+        || die "pw-dump did not return a list of objects"
+    printf '%s' "$objects"
+}
+
+# pw-cli exits 0 even when the request fails, so its output is the only signal.
+run_pw_cli() {
+    local output
+    output=$(pw-cli "$@" 2>&1) || die "pw-cli $1 failed: $output"
+    if [[ "${output,,}" == *error* ]]; then
+        die "pw-cli $1 failed: $output"
+    fi
+}
+
+# Prints one "<device path><TAB><card label>" line per v4l2loopback device.
+# Only v4l2loopback exposes a max_openers attribute.
+loopback_devices() {
+    local sysfs_entry
+    for sysfs_entry in "$sysfs_video_dir"/video*; do
+        [[ -e "$sysfs_entry/max_openers" ]] || continue
+        printf '/dev/%s\t%s\n' "${sysfs_entry##*/}" "$(<"$sysfs_entry/name")"
+    done
+}
+
+# The capability bits WirePlumber recorded when it probed the device.
+# Prints nothing if WirePlumber has no device object for that path.
+probed_capabilities() {
+    local pipewire_objects=$1 device=$2
+    jq -r --arg path "$device" '
+        first(.[]
+            | select(.type == "PipeWire:Interface:Device" and .info.props["api.v4l2.path"] == $path)
+            | .info.props
+            | .["api.v4l2.cap.device-caps"] // .["api.v4l2.cap.capabilities"] // empty)
+    ' <<<"$pipewire_objects"
+}
+
+# True when WirePlumber saw the device as a camera (V4L2_CAP_VIDEO_CAPTURE),
+# in which case it creates the camera node itself.
+wireplumber_provides_camera() {
+    local capabilities
+    capabilities=$(probed_capabilities "$1" "$2")
+    [[ -n "$capabilities" ]] && (( capabilities & 0x1 ))
+}
+
+# Prints one "<node id><TAB><device path><TAB><node name>" line per node this script created.
+managed_nodes() {
+    local pipewire_objects=$1
+    jq -r --arg managed "$managed_property" '
+        .[]
+        | select(.type == "PipeWire:Interface:Node" and .info.props[$managed] != null)
+        | [.id, .info.props["api.v4l2.path"] // "-", .info.props["node.name"] // "-"]
+        | @tsv
+    ' <<<"$pipewire_objects"
+}
+
+node_name_for() {
+    local label=$1 slug
+    slug=$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '_')
+    slug=${slug#_}
+    slug=${slug%_}
+    printf 'v4l2_input.%s' "${slug:-v4l2loopback}"
+}
+
+create_node() {
+    local device=$1 label=$2 node_name=$3
+    local description=${label//[\"\\#]/}
+    run_pw_cli create-node spa-node-factory "{
+        factory.name = api.v4l2.source
+        api.v4l2.path = \"$device\"
+        node.name = \"$node_name\"
+        node.description = \"$description\"
+        node.nick = \"$description\"
+        media.class = \"Video/Source\"
+        media.role = \"Camera\"
+        object.linger = true
+        $managed_property = true
+    }"
+    log "created camera node $node_name for $device ($label)"
+}
+
+remove_node() {
+    local id=$1 node_name=$2 device=$3
+    run_pw_cli destroy "$id"
+    log "removed camera node $node_name for $device"
+}
+
+# One reconciliation pass: every v4l2loopback device that WirePlumber did not
+# turn into a camera gets exactly one managed node, and stale ones are removed.
+sync_nodes() {
+    local pipewire_objects managed device label node_name id
+    local -A wanted_name=() wanted_label=() taken_names=()
+    pipewire_objects=$(read_pipewire_objects)
+    managed=$(managed_nodes "$pipewire_objects")
+
+    while IFS=$'\t' read -r device label; do
+        wireplumber_provides_camera "$pipewire_objects" "$device" && continue
+        node_name=$(node_name_for "$label")
+        if [[ -n "${taken_names[$node_name]:-}" ]]; then
+            node_name+="_${device##*/}"
+        fi
+        taken_names[$node_name]=1
+        wanted_name[$device]=$node_name
+        wanted_label[$device]=$label
+    done < <(loopback_devices)
+
+    while IFS=$'\t' read -r id device node_name; do
+        [[ -n "$id" ]] || continue
+        if [[ "${wanted_name[$device]:-}" == "$node_name" ]]; then
+            unset "wanted_name[$device]"
+        else
+            remove_node "$id" "$node_name" "$device"
+        fi
+    done <<<"$managed"
+
+    for device in "${!wanted_name[@]}"; do
+        create_node "$device" "${wanted_label[$device]}" "${wanted_name[$device]}"
+    done
+}
+
+all_loopback_devices_probed() {
+    local pipewire_objects device
+    pipewire_objects=$(pw-dump 2>/dev/null) || return 1
+    while IFS=$'\t' read -r device _; do
+        [[ -n "$(probed_capabilities "$pipewire_objects" "$device")" ]] || return 1
+    done < <(loopback_devices)
+}
+
+# WirePlumber's verdict on a device is only known once it has probed it, so
+# give it a moment before deciding. If it never does (no v4l2 monitor), carry on.
+wait_for_wireplumber_probe() {
+    local attempt
+    for (( attempt = 0; attempt < probe_wait_attempts; attempt++ )); do
+        if all_loopback_devices_probed; then
+            return 0
+        fi
+        sleep "$probe_wait_interval"
+    done
+}
+
+settle_and_sync() {
+    wait_for_wireplumber_probe
+    sync_nodes
+}
+
+# Service entry point. Syncs once, then again whenever a video device is added
+# or removed, which covers OBS loading the module on demand mid-session.
+# The monitor is opened before the first pass so that a device appearing during
+# that pass is queued instead of missed.
+cmd_watch() {
+    local event
+    exec 3< <(udevadm monitor --udev --subsystem-match=video4linux)
+    settle_and_sync
+    while read -r event <&3; do
+        case "$event" in
+            UDEV*" add "* | UDEV*" remove "*) settle_and_sync ;;
+        esac
+    done
+    die "udevadm monitor exited"
+}
+
+write_unit_file() {
+    mkdir -p "$(dirname "$unit_file")"
+    cat >"$unit_file" <<EOF
+[Unit]
+Description=PipeWire camera nodes for v4l2loopback devices (OBS Virtual Camera)
+After=pipewire.service wireplumber.service
+PartOf=pipewire.service wireplumber.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/$install_subpath watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=pipewire.service
+EOF
+}
+
+cmd_install() {
+    local source_script
+    refuse_root
+    require_commands
+    source_script=$(realpath "${BASH_SOURCE[0]:-}" 2>/dev/null || true)
+    [[ -f "$source_script" ]] || die "download the script to a file first, then run: bash $program_name install"
+
+    if [[ ! "$source_script" -ef "$installed_script" ]]; then
+        install -Dm755 "$source_script" "$installed_script"
+    fi
+    write_unit_file
+    systemctl --user daemon-reload
+    systemctl --user enable "$unit_name"
+    systemctl --user restart "$unit_name"
+
+    log "Installed $installed_script"
+    log "Installed and started $unit_name"
+    log
+    log "Run '$installed_script status' to see what it found."
+    log "If an app was already open, reopen its camera list."
+}
+
+cmd_uninstall() {
+    local pipewire_objects managed id device node_name
+    refuse_root
+    systemctl --user disable --now "$unit_name" 2>/dev/null || true
+    if pipewire_objects=$(pw-dump 2>/dev/null) && managed=$(managed_nodes "$pipewire_objects"); then
+        while IFS=$'\t' read -r id device node_name; do
+            [[ -n "$id" ]] || continue
+            remove_node "$id" "$node_name" "$device"
+        done <<<"$managed"
+    else
+        log "Could not reach PipeWire, so no camera nodes were removed. Any that exist go away when PipeWire restarts."
+    fi
+    rm -f "$unit_file" "$installed_script"
+    systemctl --user daemon-reload
+    log "Uninstalled $program_name"
+}
+
+cmd_status() {
+    local pipewire_objects device label managed found=0
+    require_commands
+    pipewire_objects=$(read_pipewire_objects)
+    managed=$(managed_nodes "$pipewire_objects")
+
+    log "Service: $(systemctl --user is-active "$unit_name" 2>/dev/null || true), $(systemctl --user is-enabled "$unit_name" 2>/dev/null || true)"
+    while IFS=$'\t' read -r device label; do
+        found=1
+        if wireplumber_provides_camera "$pipewire_objects" "$device"; then
+            log "$device ($label): WirePlumber provides the camera node, nothing to do"
+        elif [[ "$managed" == *$'\t'"$device"$'\t'* ]]; then
+            log "$device ($label): camera node provided by this script"
+        else
+            log "$device ($label): NO camera node. Is the service running?"
+        fi
+    done < <(loopback_devices)
+
+    if (( ! found )); then
+        log "No v4l2loopback device present."
+        log "One appears when OBS starts its virtual camera, and the service picks it up then."
+    fi
+}
+
+main() {
+    case "${1:-}" in
+        install) cmd_install ;;
+        uninstall) cmd_uninstall ;;
+        status) cmd_status ;;
+        sync) sync_nodes ;;
+        watch) cmd_watch ;;
+        *)
+            echo "Usage: $program_name install | uninstall | status | sync | watch" >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"
