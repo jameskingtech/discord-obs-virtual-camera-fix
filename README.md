@@ -7,6 +7,9 @@ It runs as a systemd user service. It needs no root, changes no system files and
 can be removed with one command. The only places it writes to are `~/.local/bin`
 and `~/.config/systemd/user`.
 
+The full story, with the diagnosis, the options that were ruled out and a way
+to try the fix by hand first, is in [docs/guide.md](docs/guide.md).
+
 ## The problem
 
 You start the virtual camera in OBS. Your webcam and capture card appear in
